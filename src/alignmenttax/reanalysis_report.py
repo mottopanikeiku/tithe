@@ -87,9 +87,11 @@ def _panels(summary: dict[str, Any], kind: str, task: str, protocol: str) -> lis
         lines = ("Equal-width confidence bins; dashed line is perfect calibration. Blue base, red instruct.",
                  "Right: question counts per bin, base/instruct.")
     else:
-        title = f"Risk-coverage, {task}, {prompt} prompts (held-out test half)"
-        lines = ("Error rate among the most confident test questions as coverage grows; exact confidence ties are averaged.",
-                 "Right: AURC, lower is better. T = held-out temperature; with two choices it keeps the ranking up to floating-point ties.")
+        title = f"Risk-coverage, {task}, {prompt} prompts (held-out questions)"
+        ranking = ("With more than two choices, T can change the order of winning log odds." if task == "mc1" else
+                   "Two-choice margins keep their order, so each model’s raw and scaled curves overlap.")
+        lines = ("Keep the most confident predictions first, averaging error rates over exact ranking ties. AURC averages over all prefix sizes; lower is better.",
+                 f"T is the temperature fitted on calibration questions. {ranking}")
     pieces = _start(1080, 95 + 245 * ((len(summary["pairs"]) + 2) // 3), title, " ".join(lines))
     pieces.extend(f'<text x="20" y="{45 + 16 * i}">{escape(line)}</text>' for i, line in enumerate(lines))
     return pieces

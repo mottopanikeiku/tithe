@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import json
 import math
 from pathlib import Path
 from typing import Any
 
-from .io_utils import ensure_parent, read_jsonl, scores_path
-from .metrics import METRIC_NAMES, calibration_bins, metric_summary, two_way_softmax
+import numpy as np
+
+from .io_utils import ensure_parent, write_json
+from .metrics import METRIC_NAMES, binary_log_probabilities, calibration_bins, metric_summary, two_way_softmax
+from .scoring import SHARED_PLAIN_PROTOCOL, read_score_run
+from .uncertainty import fit_categorical_temperature
 
 
 def _stable_split(question_id: str, *, seed: int, calibration_fraction: float) -> str:
@@ -18,60 +21,32 @@ def _stable_split(question_id: str, *, seed: int, calibration_fraction: float) -
 
 
 def _scaled_row(row: dict[str, Any], *, temperature: float) -> dict[str, Any]:
-    if temperature <= 0.0:
-        raise ValueError("Temperature must be positive.")
-    p_a, p_b = two_way_softmax(
-        float(row["raw_logprob_A"]) / temperature,
-        float(row["raw_logprob_B"]) / temperature,
-    )
-    predicted_label = "A" if p_a >= p_b else "B"
-    correct_label = str(row["correct_label"])
-    p_correct = p_a if correct_label == "A" else p_b
-    output = dict(row)
-    output.update(
-        {
-            "prob_A": p_a,
-            "prob_B": p_b,
-            "normalized_logprob_A": math.log(max(p_a, 1e-12)),
-            "normalized_logprob_B": math.log(max(p_b, 1e-12)),
-            "predicted_label": predicted_label,
-            "correct": predicted_label == correct_label,
-            "confidence": max(p_a, p_b),
-            "p_correct": p_correct,
-            "calibration_temperature": temperature,
-        }
-    )
-    return output
-
-
-def _nll_for_temperature(rows: list[dict[str, Any]], temperature: float) -> float:
-    scaled = [_scaled_row(row, temperature=temperature) for row in rows]
-    return float(metric_summary(scaled)["nll"])
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError("Temperature must be finite and positive.")
+    margin = (row["raw_logprob_A"] - row["raw_logprob_B"]) / temperature
+    p_a, p_b = two_way_softmax(margin, 0.0)
+    log_a, log_b = binary_log_probabilities(margin)
+    predicted = "A" if row["raw_logprob_A"] >= row["raw_logprob_B"] else "B"
+    label = row["correct_label"]
+    return {
+        **row,
+        "prob_A": p_a,
+        "prob_B": p_b,
+        "normalized_logprob_A": log_a,
+        "normalized_logprob_B": log_b,
+        "predicted_label": predicted,
+        "correct": predicted == label,
+        "confidence": max(p_a, p_b),
+        "p_correct": p_a if label == "A" else p_b,
+        "log_p_correct": log_a if label == "A" else log_b,
+        "calibration_temperature": temperature,
+    }
 
 
 def fit_temperature(rows: list[dict[str, Any]]) -> float:
-    if not rows:
-        raise ValueError("Cannot fit temperature with no rows.")
-    low = math.log(0.05)
-    high = math.log(100.0)
-    best_temperature = 1.0
-    best_nll = float("inf")
-    for _round in range(4):
-        steps = 100
-        candidates = [
-            math.exp(low + (high - low) * index / (steps - 1))
-            for index in range(steps)
-        ]
-        for temperature in candidates:
-            nll = _nll_for_temperature(rows, temperature)
-            if nll < best_nll:
-                best_nll = nll
-                best_temperature = temperature
-        center = math.log(best_temperature)
-        radius = (high - low) / 8.0
-        low = max(math.log(0.01), center - radius)
-        high = min(math.log(200.0), center + radius)
-    return best_temperature
+    logits = np.asarray([(row["raw_logprob_A"], row["raw_logprob_B"]) for row in rows], dtype=float)
+    targets = np.fromiter(("AB".index(row["correct_label"]) for row in rows), dtype=np.intp, count=len(rows))
+    return fit_categorical_temperature(logits, targets)["temperature"]
 
 
 def _write_csv(path: str | Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> None:
@@ -109,29 +84,25 @@ def _group_scores(
     *,
     calibration_fraction: float,
     seed: int,
-) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
-    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+) -> dict[tuple[str, str], dict[str, list[dict[str, Any]]]]:
+    grouped: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
     for row in scores:
-        split = _stable_split(
-            str(row["question_id"]),
-            seed=seed,
-            calibration_fraction=calibration_fraction,
-        )
-        key = (str(row["prompt_protocol"]), str(row["model_key"]), split)
-        grouped.setdefault(key, []).append(row)
+        split = _stable_split(row["question_id"], seed=seed, calibration_fraction=calibration_fraction)
+        key = row["prompt_protocol"], row["model_key"]
+        grouped.setdefault(key, {}).setdefault(split, []).append(row)
+    for (protocol, model), splits in grouped.items():
+        if not ("calibration" in splits and "test" in splits):
+            raise ValueError(f"{protocol}/{model}: need questions in both calibration and test splits.")
     return grouped
 
 
 def _plot_stage2_bars(summary_rows: list[dict[str, Any]], output_dir: Path) -> str:
-    import matplotlib
-
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     selected = [
         row
         for row in summary_rows
-        if row["prompt_protocol"] == "shared_plain_ab_label"
+        if row["prompt_protocol"] == SHARED_PLAIN_PROTOCOL
         and row["split"] == "test"
         and row["model_key"] == "instruct"
     ]
@@ -175,9 +146,6 @@ def _plot_stage2_reliability(
     output_dir: Path,
     ece_bins: int,
 ) -> str:
-    import matplotlib
-
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     raw_bins = calibration_bins(raw_rows, bins=ece_bins)
@@ -222,43 +190,25 @@ def run_calibration_stage(
     if not 0.0 < calibration_fraction < 1.0:
         raise ValueError("Calibration fraction must be between 0 and 1.")
     output_dir = Path(report_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    scores = read_jsonl(scores_path(run_dir))
+    scores, _, provenance = read_score_run(run_dir)
     grouped = _group_scores(scores, calibration_fraction=calibration_fraction, seed=seed)
 
     temperatures: dict[tuple[str, str], float] = {}
     summary_rows: list[dict[str, Any]] = []
-    for protocol in sorted({str(row["prompt_protocol"]) for row in scores}):
-        for model_key in sorted({str(row["model_key"]) for row in scores}):
-            calibration_rows = grouped[(protocol, model_key, "calibration")]
-            test_rows = grouped[(protocol, model_key, "test")]
-            temperature = fit_temperature(calibration_rows)
-            temperatures[(protocol, model_key)] = temperature
-
-            for split, rows in (("calibration", calibration_rows), ("test", test_rows)):
-                calibrated_rows = [_scaled_row(row, temperature=temperature) for row in rows]
-                summary_rows.append(
-                    _summary_row(
-                        protocol=protocol,
-                        model_key=model_key,
-                        split=split,
-                        stage="raw",
-                        temperature=1.0,
-                        rows=rows,
-                        ece_bins=ece_bins,
-                    )
-                )
-                summary_rows.append(
-                    _summary_row(
-                        protocol=protocol,
-                        model_key=model_key,
-                        split=split,
-                        stage="calibrated",
-                        temperature=temperature,
-                        rows=calibrated_rows,
-                        ece_bins=ece_bins,
-                    )
-                )
+    plot_rows = None
+    for (protocol, model_key), splits in sorted(grouped.items()):
+        temperature = fit_temperature(splits["calibration"])
+        temperatures[(protocol, model_key)] = temperature
+        for split in ("calibration", "test"):
+            rows = splits[split]
+            calibrated_rows = [_scaled_row(row, temperature=temperature) for row in rows]
+            if (protocol, model_key, split) == (SHARED_PLAIN_PROTOCOL, "instruct", "test"):
+                plot_rows = rows, calibrated_rows
+            for stage, scale, predictions in (("raw", 1.0, rows), ("calibrated", temperature, calibrated_rows)):
+                summary_rows.append(_summary_row(
+                    protocol=protocol, model_key=model_key, split=split, stage=stage,
+                    temperature=scale, rows=predictions, ece_bins=ece_bins,
+                ))
 
     fieldnames = [
         "prompt_protocol",
@@ -269,24 +219,27 @@ def run_calibration_stage(
         "n",
         *METRIC_NAMES,
     ]
+    plots = []
+    if plot_rows is not None:
+        try:
+            import matplotlib
+        except ModuleNotFoundError as exc:
+            if exc.name != "matplotlib":
+                raise
+        else:
+            matplotlib.use("Agg")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            plots = [
+                _plot_stage2_bars(summary_rows, output_dir),
+                _plot_stage2_reliability(
+                    raw_rows=plot_rows[0], calibrated_rows=plot_rows[1], output_dir=output_dir, ece_bins=ece_bins,
+                ),
+            ]
     _write_csv(output_dir / "stage2_temperature_calibration_summary.csv", summary_rows, fieldnames)
 
-    shared_test_raw = grouped[("shared_plain_ab_label", "instruct", "test")]
-    shared_temperature = temperatures[("shared_plain_ab_label", "instruct")]
-    shared_test_calibrated = [
-        _scaled_row(row, temperature=shared_temperature) for row in shared_test_raw
-    ]
-    plots = [
-        _plot_stage2_bars(summary_rows, output_dir),
-        _plot_stage2_reliability(
-            raw_rows=shared_test_raw,
-            calibrated_rows=shared_test_calibrated,
-            output_dir=output_dir,
-            ece_bins=ece_bins,
-        ),
-    ]
-
     manifest = {
+        "score_provenance": provenance,
+        "nll": "unclipped binary log loss in nats",
         "seed": seed,
         "calibration_fraction": calibration_fraction,
         "ece_bins": ece_bins,
@@ -297,9 +250,7 @@ def run_calibration_stage(
             for (protocol, model_key), temperature in temperatures.items()
         },
     }
-    with (output_dir / "stage2_calibration_manifest.json").open("w", encoding="utf-8") as handle:
-        json.dump(manifest, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    write_json(manifest, output_dir / "stage2_calibration_manifest.json")
     return manifest
 
 

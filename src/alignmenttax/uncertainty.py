@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
+from decimal import Decimal, localcontext
+from functools import cmp_to_key
 from typing import Any
 
 import numpy as np
@@ -12,13 +15,24 @@ from .metrics import METRIC_NAMES, calibration_bins
 TEMPERATURE_BOUNDS = (0.01, 200.0)
 
 
-def probability_rows(logits: np.ndarray, temperature: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+def _check_temperature(temperature: float) -> None:
     if not np.isfinite(temperature) or temperature <= 0:
         raise ValueError("Temperature must be finite and positive.")
-    shifted = (logits - logits.max(axis=1, keepdims=True)) / temperature
-    log_normalizer = np.log(np.exp(shifted).sum(axis=1, keepdims=True))
-    log_probabilities = shifted - log_normalizer
-    return np.exp(log_probabilities), log_probabilities
+
+
+def probability_rows(logits: np.ndarray, temperature: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    _check_temperature(temperature)
+    winner = np.arange(len(logits)), logits.argmax(axis=1)
+    shifted = (logits - logits[winner][:, None]) / temperature
+    weights = np.exp(shifted)
+    # Set aside exactly one unit, even for tied maxima. Adding the remaining
+    # mass to 1 before taking the log would erase small but nonzero losses.
+    weights[winner] = 0.0
+    remaining = weights.sum(axis=1, keepdims=True)
+    weights[winner] = 1.0
+    weights /= 1.0 + remaining
+    shifted -= np.log1p(remaining)
+    return weights, shifted
 
 
 def categorical_values(logits: np.ndarray, targets: np.ndarray, temperature: float = 1.0) -> np.ndarray:
@@ -26,7 +40,10 @@ def categorical_values(logits: np.ndarray, targets: np.ndarray, temperature: flo
     indices = np.arange(len(targets))
     correct = (logits.argmax(axis=1) == targets).astype(float)
     confidence = probabilities.max(axis=1)
-    brier = (probabilities ** 2).sum(axis=1) - 2 * probabilities[indices, targets] + 1
+    # Sum the other probabilities for the target residual: 1 - p can round to zero.
+    probabilities[indices, targets] = 0.0
+    probabilities[indices, targets] = -probabilities.sum(axis=1)
+    brier = np.einsum("ij,ij->i", probabilities, probabilities)
     return np.column_stack((correct, confidence, confidence - correct, brier, -log_probabilities[indices, targets]))
 
 
@@ -88,34 +105,89 @@ def baseline_logits(
     return {"uniform": uniform, "constant": constant}, baseline_targets, priors
 
 
-def risk_coverage(values: np.ndarray) -> dict[str, Any]:
-    """Expected prefix risk under random ordering inside exact confidence ties."""
-    confidence, errors = values[:, 1], 1 - values[:, 0]
-    order = np.argsort(-confidence, kind="stable")
-    confidence, errors = confidence[order], errors[order]
-    starts = np.r_[0, np.flatnonzero(confidence[1:] != confidence[:-1]) + 1]
-    ends = np.r_[starts[1:], len(errors)]
-    expected_errors = np.empty(len(errors))
-    prior_errors = 0.0
-    for start, end in zip(starts, ends):
-        rate = errors[start:end].mean()
-        expected_errors[start:end] = prior_errors + np.arange(1, end - start + 1) * rate
-        prior_errors += errors[start:end].sum()
-    risks = expected_errors / np.arange(1, len(errors) + 1)
+def _refine_rival_ties(order: np.ndarray, breaks: np.ndarray, logits: np.ndarray, temperature: float) -> None:
+    """Compare rival masses only within a rounded tie, before scaling rounds the logits."""
+    edges = np.r_[0, np.flatnonzero(breaks) + 1, len(order)]
+    scale = Decimal.from_float(float(temperature))
+    with localcontext() as ctx:
+        ctx.prec = 90
+
+        def compare(a: Counter, b: Counter) -> int:
+            # Cancel per *pair*: a third row need not share their leading mass.
+            if a == b:
+                return 0
+            left, right = a - b, b - a
+            shift = max(left.keys() | right.keys())
+
+            def mass(counts: Counter) -> Decimal:
+                return sum((n * ((x - shift) / scale).exp() for x, n in counts.items()), Decimal(0))
+
+            x, y = mass(left), mass(right)
+            return (x > y) - (x < y)
+
+        key = cmp_to_key(compare)
+        for group in np.flatnonzero(np.diff(edges) > 1):
+            start, stop = edges[group:group + 2]
+            indices = order[start:stop]
+            keys = []
+            for i in indices:
+                # Keeping the winner adds the same unit to every mass.
+                row = sorted(Decimal.from_float(float(x)) for x in logits[i] if np.isfinite(x))
+                keys.append(key(Counter(x - row[-1] for x in row)))
+            permutation = sorted(range(len(keys)), key=keys.__getitem__)
+            indices[:] = indices[permutation]
+            breaks[start:stop - 1] = [keys[a] != keys[b] for a, b in zip(permutation, permutation[1:])]
+
+
+def risk_coverage(
+    values: np.ndarray, *, logits: np.ndarray | None = None, temperature: float = 1.0,
+) -> dict[str, Any]:
+    """Rank unscaled logits at the evaluation temperature, or replay supplied confidences."""
+    _check_temperature(temperature)
+    if logits is None:
+        ranking = values[:, 1]
+        key = "confidence"
+    elif logits.shape[1] == 2:
+        # Winning probability is monotone in this margin at every positive temperature.
+        ranking = np.abs(logits[:, 0] - logits[:, 1])
+        key = "absolute log-likelihood margin"
+    else:
+        # Sort to exclude exactly one winner and sum equivalent candidate sets in
+        # the same order. Log odds still distinguish rows when every loser underflows.
+        ordered = np.array(logits, dtype=float, copy=True)
+        ordered.sort(axis=1)
+        losers = ordered[:, :-1]
+        losers -= ordered[:, -1:]
+        if temperature != 1.0:
+            losers /= temperature
+        ranking = -np.logaddexp.reduce(losers, axis=1)
+        key = "winning log-odds"
+    order = np.argsort(-ranking, kind="stable")
+    ranking = ranking[order]
+    breaks = ranking[1:] != ranking[:-1]
+    if logits is not None and logits.shape[1] > 2 and not breaks.all():
+        _refine_rival_ties(order, breaks, logits, temperature)
+    errors = 1 - values[order, 0]
+    # Within a tie, expected cumulative errors grow linearly between the group endpoints.
+    edges = np.r_[0, np.flatnonzero(breaks) + 1, len(errors)]
+    cumulative = np.r_[0.0, errors.cumsum()]
+    prefixes = np.arange(1, len(errors) + 1)
+    risks = np.interp(prefixes, edges, cumulative[edges]) / prefixes
     retained = np.unique(np.ceil(np.linspace(0.05, 1.0, 20) * len(errors)).astype(int))
     return {"aurc": float(risks.mean()), "random_ranking_risk": float(errors.mean()),
-            "tie_policy": "Expected risk over random ordering within exact confidence ties",
+            "tie_policy": f"Expected risk over random ordering within exact {key} ties",
             "curve": [{"n": int(k), "coverage": float(k / len(errors)), "risk": float(risks[k - 1])} for k in retained]}
 
 
-def diagnostics(values: np.ndarray) -> dict[str, Any]:
+def diagnostics(values: np.ndarray, *, logits: np.ndarray, temperature: float = 1.0) -> dict[str, Any]:
     rows = [{"correct": bool(correct), "confidence": float(confidence)} for correct, confidence in values[:, :2]]
     reliability = {strategy: calibration_bins(rows, bins=10, binning=strategy)
                    for strategy in ("equal_frequency", "equal_width")}
     sensitivity = {strategy: {str(bins): sum(float(row["ece_contribution"]) for row in calibration_bins(rows, bins=bins, binning=strategy))
                               for bins in (5, 10, 15, 20, 50)} for strategy in reliability}
     return {"metrics": dict(zip(METRIC_NAMES, _resampled_metrics(values, np.arange(len(values))[None, :])[0].tolist())),
-            "reliability": reliability, "ece_sensitivity": sensitivity, "risk_coverage": risk_coverage(values)}
+            "reliability": reliability, "ece_sensitivity": sensitivity,
+            "risk_coverage": risk_coverage(values, logits=logits, temperature=temperature)}
 
 
 def label_diagnostics(logits: np.ndarray, targets: np.ndarray) -> dict[str, Any]:

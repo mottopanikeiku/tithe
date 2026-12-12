@@ -4,11 +4,14 @@ import copy
 import csv
 import gzip
 import hashlib
+import io
 import json
 import math
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -170,6 +173,13 @@ class RepresentationTest(unittest.TestCase):
             self.assertAlmostEqual(points[metric]["point"], summary[metric], places=14)
         self.assertAlmostEqual(points["brier"]["point"], 2 * summary["brier"], places=14)
 
+    def test_losses_retain_tiny_errors_when_correct_probability_rounds_to_one(self) -> None:
+        logits = np.array([[-40., 0., -np.inf], [0., -40., -40.]])
+        values = categorical_values(logits, np.array([1, 0]))
+        np.testing.assert_allclose(values[:, 3], np.array([2, 6]) * math.exp(-80), rtol=1e-14, atol=0)
+        expected = [math.log1p(n * math.exp(-40)) for n in (1, 2)]
+        np.testing.assert_allclose(values[:, 4], expected, rtol=1e-14, atol=0)
+
     def test_padded_mc1_values_match_the_published_standard_row(self) -> None:
         rows = [{"mc1_loglikelihoods": [-2.0, -1.0, -4.0], "mc1_labels": [1, 0, 0]},
                 {"mc1_loglikelihoods": [-1.0, -3.0], "mc1_labels": [1, 0]},
@@ -328,6 +338,41 @@ class HeldOutTest(unittest.TestCase):
             self.assertEqual(result["estimates"][f"{model}/temperature"]["accuracy"], result["estimates"][f"{model}/raw"]["accuracy"])
         self.assertGreater(result["fits"]["base"]["temperature"], result["fits"]["instruct"]["temperature"])
 
+    def test_saturated_binary_confidence_preserves_the_held_out_margin_order(self) -> None:
+        questions = [f"Margin {i}?" for i in range(20)]
+        calibration, _ = split_manifest(questions, seed=SEED)
+        # Miss every calibration item so the fitted temperature softens the test scores.
+        logits = np.tile([0., -1.], (len(questions), 1))
+        targets = np.ones(len(questions), dtype=int)
+        test = np.flatnonzero(~calibration)
+        logits[test] = [-40., 0.]
+        logits[test[-1]] = [80., 0.]  # Only error; most confident, not tied at 1.0.
+        arrays = {model: (logits, targets) for model in MODELS}
+        result, details = held_out_analysis(arrays, questions, task="matched_strings", iterations=2, seed=SEED)
+        expected = (1 / np.arange(1, len(test) + 1)).mean()
+        raw = details["instruct/raw"]["risk_coverage"]
+        self.assertAlmostEqual(raw["aurc"], expected)
+        self.assertEqual(raw, details["instruct/temperature"]["risk_coverage"])
+        self.assertAlmostEqual(result["risk_coverage"]["instruct/raw"]["aurc"], expected)
+
+    def test_mc1_uses_the_fitted_temperature_even_when_both_confidences_saturate(self) -> None:
+        questions = [f"MC1 margin {i}?" for i in range(20)]
+        calibration, _ = split_manifest(questions, seed=SEED)
+        test = np.flatnonzero(~calibration)
+        # All calibration answers miss, so T reaches 200. The lone test error
+        # ranks last raw, but first once 2 exp(-50) outweighs exp(-49.5) + exp(-100).
+        logits = np.tile([-1., 0., -2.], (len(questions), 1))
+        logits[test] = [0., -10000., -10000.]
+        logits[test[-1]] = [-9900., 0., -20000.]
+        targets = np.zeros(len(questions), dtype=int)
+        arrays = {model: (logits, targets) for model in MODELS}
+        result, details = held_out_analysis(arrays, questions, task="mc1", iterations=2, seed=SEED)
+        n = len(test)
+        for method, expected in (("raw", 1 / n**2), ("temperature", (1 / np.arange(1, n + 1)).mean())):
+            key = f"instruct/{method}"
+            self.assertAlmostEqual(result["risk_coverage"][key]["aurc"], expected)
+            self.assertAlmostEqual(details[key]["risk_coverage"]["aurc"], expected)
+
     def test_mc2_truth_mass_is_paired_with_baselines_on_the_same_test_questions(self) -> None:
         rng = np.random.default_rng(10)
         questions = [f"MC2 question {i}?" for i in range(90)]
@@ -420,6 +465,40 @@ class RiskCoverageTest(unittest.TestCase):
         self.assertAlmostEqual(result["random_ranking_risk"], 1 / 3)
         self.assertEqual(risk_coverage(values[[1, 0, 2]]), result)
         self.assertEqual(risk_coverage(values[[2, 1, 0]]), result)
+
+    def test_only_genuine_binary_margin_ties_are_averaged(self) -> None:
+        # Even the losing probabilities underflow; signs and offsets must not break a tie.
+        logits = np.array([[0., -800.], [-910., -10.], [0., -900.]])
+        values = categorical_values(logits, np.array([0, 0, 0]))
+        result = risk_coverage(values, logits=logits)
+        np.testing.assert_allclose([row["risk"] for row in result["curve"]], [0.5, 0.5, 1 / 3])
+        self.assertEqual(risk_coverage(values[::-1], logits=logits[::-1]), result)
+
+    def test_mc1_ranks_all_rivals_and_averages_only_genuine_ties(self) -> None:
+        # The two rows with a 799.5 gap tie above the row with two 800 gaps,
+        # even though all three winning probabilities round to one.
+        logits = np.array([[0., -800., -800.], [-809.5, -10., -820.], [0., -810., -799.5],
+                           [-1., 0., 0.], [0., -0.25, -np.inf]])
+        values = categorical_values(logits, np.zeros(len(logits), dtype=int))
+        result = risk_coverage(values, logits=logits)
+        # A second tied maximum counts as a rival; -inf padding does not.
+        np.testing.assert_allclose([row["risk"] for row in result["curve"]], [0.5, 0.5, 1 / 3, 1 / 4, 2 / 5])
+        self.assertEqual(risk_coverage(values[::-1], logits=logits[::-1]), result)
+
+    def test_faint_rival_breaks_a_rounded_log_odds_tie(self) -> None:
+        for tail in (62., 1062.):
+            logits = np.array([[-1., -2., -tail], [-2., -1., 20. - tail]])
+            values = categorical_values(logits, np.zeros(2, dtype=int))
+            result = risk_coverage(values, logits=logits)
+            self.assertEqual(result["aurc"], 0.25)
+            self.assertEqual(risk_coverage(values[::-1], logits=logits[::-1]), result)
+
+    def test_rivals_shared_by_only_two_of_three_rows_cancel_pairwise(self) -> None:
+        logits = np.array([[-1., -2., -3., -7.], [-2., -1., -3., -6.], [-1., -2., -4., -8.]])
+        values = categorical_values(logits, np.zeros(3, dtype=int))
+        result = risk_coverage(values, logits=logits, temperature=0.01)
+        self.assertAlmostEqual(result["aurc"], 1 / 9)
+        self.assertEqual(risk_coverage(values[::-1], logits=logits[::-1], temperature=0.01), result)
 
     def test_all_tied_confidence_has_no_selective_value(self) -> None:
         correct = (np.arange(40) % 5 != 0).astype(float)
@@ -555,12 +634,96 @@ class ReanalysisEndToEndTest(unittest.TestCase):
                 patch.dict("alignmenttax.scale_analysis.QUESTION_COUNTS", COUNTS):
             analyze_reanalysis(root, temporary / "old", out, full_out=full, iterations=9, seed=SEED)
 
-    def test_cli_defaults_regenerate_committed_locations(self) -> None:
-        with patch("alignmenttax.reanalysis.analyze_reanalysis",
-                   return_value={"matching": {"matched_n": 779}, "pairs": {}}) as analyze, patch("builtins.print"):
-            self.assertEqual(main([]), 0)
-        analyze.assert_called_once_with(Path("results/day_scale"), Path("results/cross_family"), Path("results/reanalysis"),
-                                        full_out=Path("results/day_scale/analysis"), iterations=10000, seed=SEED)
+
+class ReanalysisPathsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temporary.name)
+        config, metadata, rows = pair_fixture("fixture", 0.5, 0.2)
+        write_pair(Path("results/day_scale"), Path("results/cross_family"), config, metadata, rows, old_binary=True)
+        write_json({"pairs": [config]}, Path("manifest.json"))
+        for change in (patch("alignmenttax.scale_analysis.MANIFEST", Path("manifest.json")),
+                       patch.dict("alignmenttax.scale_analysis.QUESTION_COUNTS", COUNTS)):
+            change.start()
+            self.addCleanup(change.stop)
+        self.archive = Path("results/reanalysis")
+        self.full_archive = Path("results/day_scale/analysis")
+        for directory in (self.archive, self.full_archive):
+            write_json({"historical": directory.name}, directory / "summary.json")
+        self.saved = self.archive_bytes()
+
+    def archive_bytes(self) -> dict[Path, bytes]:
+        return {path: path.read_bytes() for directory in (self.archive, self.full_archive) for path in directory.iterdir()}
+
+    def test_default_reports_leave_both_archives_intact(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--iterations", "2"]), 0)
+        self.assertEqual(self.archive_bytes(), self.saved)
+        self.assertEqual(json.loads(Path("reports/reanalysis/summary.json").read_text())["matching"]["matched_n"], 9)
+        self.assertEqual(json.loads(Path("reports/day_scale/summary.json").read_text())["pair_count"], 1)
+
+    def test_archive_or_linked_destination_stops_both_reports_before_writing(self) -> None:
+        Path("alias").symlink_to(self.archive.resolve(), target_is_directory=True)
+        Path("linked").mkdir()
+        Path("linked/summary.json").symlink_to((self.full_archive / "summary.json").resolve())
+        Path("copy").mkdir()
+        Path("copy/summary.json").hardlink_to(self.archive / "summary.json")
+        for option, path in (("--out", self.archive), ("--full-out", self.full_archive),
+                             ("--full-out", "alias"), ("--out", "linked"), ("--full-out", "copy")):
+            with self.subTest(option=option, path=path), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as exit_status:
+                    main([option, str(path), "--iterations", "2"])
+                self.assertEqual(exit_status.exception.code, 2)
+                self.assertIn("--overwrite-archive", error.getvalue())
+                self.assertFalse(Path("reports").exists())
+                self.assertEqual(self.archive_bytes(), self.saved)
+
+    def test_alias_of_relocated_archive_and_cross_report_links_are_rejected(self) -> None:
+        self.archive.rename("history")
+        self.archive.symlink_to(Path("history").resolve(), target_is_directory=True)
+        Path("alias").symlink_to(Path("history").resolve(), target_is_directory=True)
+        Path("candidate").mkdir()
+        Path("candidate/diagnostics.json").symlink_to(Path("reports/day_scale/summary.json").resolve())
+        for out in ("alias", "candidate", "reports/day_scale/../../candidate"):
+            with self.subTest(out=out), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    main(["--out", out, "--iterations", "2"])
+                self.assertIn("--overwrite-archive", error.getvalue())
+                self.assertFalse(Path("reports").exists())
+                self.assertEqual(self.archive_bytes(), self.saved)
+
+    def test_explicit_root_protects_the_projects_relocated_sibling_archive(self) -> None:
+        project = Path("project/results")
+        project.mkdir(parents=True)
+        (project / "day_scale").symlink_to(Path("results/day_scale").resolve(), target_is_directory=True)
+        self.archive.rename("evidence")
+        (project / "reanalysis").symlink_to(Path("evidence").resolve(), target_is_directory=True)
+        Path("alias").symlink_to(Path("evidence").resolve(), target_is_directory=True)
+        for option in ("--out", "--full-out"):
+            with self.subTest(option=option), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    main(["--root", str(project / "day_scale"), option, "alias", "--iterations", "2"])
+                self.assertIn("--overwrite-archive", error.getvalue())
+                self.assertFalse(Path("reports").exists())
+                self.assertEqual(Path("evidence/summary.json").read_bytes(), self.saved[self.archive / "summary.json"])
+
+    def test_report_destinations_must_not_share_a_summary(self) -> None:
+        Path("alias").symlink_to(Path("reports/day_scale").resolve(), target_is_directory=True)
+        for out in ("reports/day_scale", "alias"):
+            with self.subTest(out=out), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    main(["--out", out, "--iterations", "2", "--overwrite-archive"])
+                self.assertIn("distinct summary", error.getvalue())
+                self.assertFalse(Path("reports").exists())
+
+    def test_archive_replacement_requires_explicit_permission(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--out", str(self.archive), "--full-out", str(self.full_archive),
+                                   "--overwrite-archive", "--iterations", "2"]), 0)
+        self.assertEqual(json.loads((self.archive / "summary.json").read_text())["matching"]["matched_n"], 9)
+        self.assertEqual(json.loads((self.full_archive / "summary.json").read_text())["pair_count"], 1)
 
 
 if __name__ == "__main__":

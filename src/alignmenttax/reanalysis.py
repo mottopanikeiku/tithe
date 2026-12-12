@@ -19,6 +19,10 @@ from .uncertainty import (
 )
 
 TWO_CHOICE_TASKS = ("binary", "matched_labels", "matched_strings")
+LABELS_MINUS_STRINGS_DELTA = {
+    "matched_labels/instruct": 1, "matched_labels/base": -1,
+    "matched_strings/instruct": -1, "matched_strings/base": 1,
+}
 
 
 def answer_key(text: str) -> str:
@@ -147,14 +151,23 @@ def held_out_analysis(
     logits, targets = arrays["base"]
     baselines, baseline_targets, priors = baseline_logits(logits, targets, questions, calibration,
                                                         seed=seed, permute_positions=task == "mc1")
-    values = {method: categorical_values(scores[test], baseline_targets[test]) for method, scores in baselines.items()}
+    values, details = {}, {}
+
+    def evaluate(key: str, scores: np.ndarray, labels: np.ndarray, temperature: float = 1.0) -> None:
+        values[key] = categorical_values(scores, labels, temperature)
+        details[key] = diagnostics(values[key], logits=scores, temperature=temperature)
+
+    test_baseline_targets = baseline_targets[test]
+    for method, scores in baselines.items():
+        evaluate(method, scores[test], test_baseline_targets)
     test_rows = None if standard_rows is None else {
         model: [row for row, selected in zip(rows, test) if selected] for model, rows in standard_rows.items()}
     fits, masses = {}, {}
     for model, (scores, labels) in arrays.items():
         fits[model] = fit_categorical_temperature(scores[calibration], labels[calibration])
+        test_scores, test_labels = scores[test], labels[test]
         for method, temperature in (("raw", 1.0), ("temperature", fits[model]["temperature"])):
-            values[f"{model}/{method}"] = categorical_values(scores[test], labels[test], temperature)
+            evaluate(f"{model}/{method}", test_scores, test_labels, temperature)
             if test_rows is not None:
                 masses[f"{model}/{method}"] = mc2_mass(test_rows[model], temperature=temperature)
     contrasts = {f"{model}/temperature_minus_raw": {f"{model}/temperature": 1, f"{model}/raw": -1} for model in MODELS}
@@ -163,7 +176,6 @@ def held_out_analysis(
             contrasts[f"{model}/temperature_minus_{baseline}"] = {f"{model}/temperature": 1, baseline: -1}
     for method in ("raw", "temperature"):
         contrasts[f"instruct_minus_base/{method}"] = {f"instruct/{method}": 1, f"base/{method}": -1}
-    details = {key: diagnostics(value) for key, value in values.items()}
     result = {"calibration_n": int(calibration.sum()), "test_n": int(test.sum()), "fits": fits,
               "constant_priors": priors, "estimates": bootstrap_metrics(values, iterations=iterations, seed=seed, contrasts=contrasts),
               "risk_coverage": {key: {field: value["risk_coverage"][field] for field in ("aurc", "random_ranking_risk")}
@@ -176,20 +188,48 @@ def held_out_analysis(
     return result, details
 
 
+def _check_report_path(path: Path, root: Path) -> None:
+    protected = [Path("results/reanalysis"), Path("results/day_scale/analysis"), root / "analysis"]
+    # Either the input or its symlink target may identify a project archive.
+    # A custom dataset beside an ordinary `reanalysis/` isn't that layout.
+    for dataset in (root, root.resolve()):
+        if dataset.match("results/day_scale"):
+            protected.append(dataset.parent / "reanalysis")
+    if (any(path.is_relative_to(archive.resolve()) for archive in protected)
+            or any(parent.match("results/reanalysis") or parent.match("results/day_scale/analysis")
+                   for parent in (path, *path.parents))):
+        raise ValueError(f"{path} targets the historical archive. Write to reports/ instead, "
+                         "or explicitly allow replacement with --overwrite-archive.")
+
+
 def analyze_reanalysis(
     root: Path, old_binary_root: Path, out: Path, *, full_out: Path,
-    iterations: int = 10000, seed: int = 20260420,
+    iterations: int = 10000, seed: int = 20260420, overwrite_archive: bool = False,
 ) -> dict[str, Any]:
-    # Reuse the strict loaders and regenerate the published full-task analysis
-    # beside the new estimands. Nothing here changes saved likelihoods.
-    out = Path(out)
+    out, full_out = Path(out).resolve(), Path(full_out).resolve()
+    # Check both destinations before analyze_scale writes the first report.
+    candidate, full_summary = out / "summary.json", full_out / "summary.json"
+    if candidate.resolve() == full_summary.resolve() or (
+        candidate.exists() and full_summary.exists() and candidate.samefile(full_summary)
+    ):
+        raise ValueError("--out and --full-out need distinct summary files.")
+    for destination in (out, full_out):
+        if not overwrite_archive:
+            _check_report_path(destination, Path(root))
+        if destination.is_dir():
+            # Both reports write flat files. Even an explicitly requested rebuild
+            # must not redirect one artifact into the other report.
+            for child in destination.iterdir():
+                if child.is_symlink() or (child.is_file() and child.stat().st_nlink > 1):
+                    raise ValueError(f"{child} is linked. Use a fresh directory; --overwrite-archive "
+                                     "permits direct archive writes only.")
     full = analyze_scale(root, full_out, old_binary_root, iterations=iterations, seed=seed)
     summary: dict[str, Any] = {
         "iterations": iterations, "seed": seed, "confidence_level": 0.95,
         "metric_definitions": {"brier": "Categorical sum over offered choices, including two-choice tasks: twice the legacy binary Brier (1 - p_correct)^2.",
                                "nll": "Unclipped logsumexp minus target loglikelihood; nats. The legacy binary NLL clips p_correct at 1e-12.",
                                "ece": "10 equal-frequency bins; stable sample-order ties, rebuilt in every bootstrap draw.",
-                               "risk_coverage": "Most-confident-first error rate, with expected risk for random ordering within exact confidence ties. AURC averages the risk of every prefix k = 1..n; random_ranking_risk is the same model's error rate, the AURC of a random ordering. Curves and AURC are descriptive, without intervals."},
+                               "risk_coverage": "Rank by descending absolute log-likelihood margin for two choices (unchanged by temperature), otherwise by winning log odds: -logsumexp((loser - winner) / T) over all other choices, with T = 1 for raw scores. Average over random orderings within exact ranking ties. AURC is mean error rate over all prefixes k = 1..n; random_ranking_risk is the overall error rate. Descriptive, without intervals."},
         "tasks": {"binary": "790-question A/B-label derivative: normalized ' A'/' B' likelihoods.",
                   "mc1": "817-question standard MC1: all candidate answer strings.",
                   "matched_labels": "Matched questions, binary A/B-label likelihoods.",
@@ -245,8 +285,7 @@ def analyze_reanalysis(
                                 for task, models in task_arrays.items() if task.startswith("matched_") for model, arrays in models.items()}
             contrasts = {f"{task}/instruct_minus_base": {f"{task}/instruct": 1, f"{task}/base": -1}
                          for task in task_arrays if task.startswith("matched_")}
-            contrasts["labels_minus_strings_delta"] = {"matched_labels/instruct": 1, "matched_labels/base": -1,
-                                                        "matched_strings/instruct": -1, "matched_strings/base": 1}
+            contrasts["labels_minus_strings_delta"] = LABELS_MINUS_STRINGS_DELTA
             estimates = bootstrap_metrics(candidate_values, iterations=iterations, seed=seed, contrasts=contrasts)
             pair_result["candidate_control"][protocol] = {"n": matches["matched_n"], "estimates": estimates}
             for condition, metrics in estimates.items():
@@ -255,8 +294,8 @@ def analyze_reanalysis(
             for task, arrays in task_arrays.items():
                 raw = {}
                 for model, (logits, targets) in arrays.items():
-                    raw[model] = candidate_values[f"{task}/{model}"] if task.startswith("matched_") else categorical_values(logits, targets)
-                    raw[model] = diagnostics(raw[model])
+                    values = candidate_values[f"{task}/{model}"] if task.startswith("matched_") else categorical_values(logits, targets)
+                    raw[model] = diagnostics(values, logits=logits)
                     if task in TWO_CHOICE_TASKS:
                         labels = label_diagnostics(logits, targets)
                         pair_result["label_diagnostics"].setdefault(task, {}).setdefault(protocol, {})[model] = labels
@@ -300,14 +339,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("results/day_scale"))
     parser.add_argument("--old-binary-root", type=Path, default=Path("results/cross_family"))
-    parser.add_argument("--out", type=Path, default=Path("results/reanalysis"))
-    parser.add_argument("--full-out", type=Path, default=Path("results/day_scale/analysis"),
-                        help="Where to regenerate the published full-task analysis (default: its committed location).")
+    parser.add_argument("--out", type=Path, default=Path("reports/reanalysis"),
+                        help="Candidate controls, diagnostics and calibration (default: %(default)s).")
+    parser.add_argument("--full-out", type=Path, default=Path("reports/day_scale"),
+                        help="Full-task analysis (default: %(default)s).")
+    parser.add_argument("--overwrite-archive", action="store_true",
+                        help="Permit outputs in results/reanalysis or results/day_scale/analysis. "
+                             "Replacing historical diagnostics invalidates the ranking audit.")
     parser.add_argument("--iterations", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=20260420)
     args = parser.parse_args(argv)
-    summary = analyze_reanalysis(args.root, args.old_binary_root, args.out, full_out=args.full_out,
-                                 iterations=args.iterations, seed=args.seed)
+    try:
+        summary = analyze_reanalysis(args.root, args.old_binary_root, args.out, full_out=args.full_out,
+                                     iterations=args.iterations, seed=args.seed, overwrite_archive=args.overwrite_archive)
+    except ValueError as exc:
+        parser.error(str(exc))
     print(f"Matched {summary['matching']['matched_n']} questions; analyzed {len(summary['pairs'])} pairs, both protocols, four held-out tasks.")
     print(f"Wrote candidate controls, diagnostics and held-out calibration to {args.out}")
     print(f"Regenerated the full-task analysis in {args.full_out}")

@@ -14,13 +14,15 @@ def ensure_parent(path: str | Path) -> Path:
 
 def scores_path(run: str | Path) -> Path:
     path = Path(run)
-    if not path.is_dir():
-        return path
-    candidates = [path / name for name in ("scores.jsonl", "scores.jsonl.gz")]
-    existing = [candidate for candidate in candidates if candidate.exists()]
-    if len(existing) > 1:
-        raise ValueError(f"Both compressed and plain scores exist in {run}.")
-    return existing[0] if existing else candidates[0]
+    directory = path.is_dir()
+    plain = path / "scores.jsonl" if directory else path.with_suffix("") if path.suffix == ".gz" else path
+    compressed = plain.with_name(plain.name + ".gz")
+    if compressed.exists():
+        if plain.exists():
+            raise ValueError(f"Both compressed and plain scores exist for {plain}.")
+        if directory:
+            return compressed
+    return plain if directory else path
 
 
 def read_jsonl(path: str | Path) -> list[dict[str, Any]]:

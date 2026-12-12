@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="648" height="600" viewBox="0 0 540 500" role="img" aria-labelledby="title desc">
+<title id="title">Change in calibration error</title>
+<desc id="desc">Positive changes mean worse calibration. Dots show the A/B change minus the text change. Whiskers are pointwise 95% intervals from paired question resampling.</desc>
+<rect width="540" height="500" fill="white"/>
+<g font-family="Arial, Helvetica, sans-serif" font-size="21" fill="#162b3b">
+<text x="14" y="36" font-size="28" font-weight="bold">Change in calibration error</text>
+<text x="14" y="65" fill="#415466">Instruct minus base, in percentage points</text>
+<g font-weight="bold">
+<text x="14" y="101">Pair</text>
+<text x="222" y="101" text-anchor="end">A/B</text>
+<text x="291" y="101" text-anchor="end">Text</text>
+<text x="415" y="101" text-anchor="middle">A/B − text</text>
+</g>
+<path d="M384 112V437 M434 112V437 M484 112V437" stroke="#d6e0e6"/>
+<path d="M334 112V437" stroke="#536778" stroke-width="1.8"/>
+<path d="M14 112H526 M14 437H526" stroke="#8296a6"/>
+<g transform="translate(0 131)"><title>SmolLM2 1.7B: +32.9 [+28.6, +37.1]</title>
+<text x="14" y="7">SmolLM2 1.7B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+32.2</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−0.7</text>
+<path d="M477.0 0H519.4 M477.0 -5v10 M519.4 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="498.4" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 167)"><title>Mistral 7B: +22.4 [+17.0, +26.6]</title>
+<text x="14" y="7">Mistral 7B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+9.0</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−13.4</text>
+<path d="M419.0 0H466.8 M419.0 -5v10 M466.8 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="445.8" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 203)"><title>OLMo-2 1B: +22.3 [+16.8, +26.5]</title>
+<text x="14" y="7">OLMo-2 1B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+12.5</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−9.7</text>
+<path d="M417.9 0H466.7 M417.9 -5v10 M466.7 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="445.3" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 239)"><title>OLMo-2 7B: +20.0 [+15.2, +23.2]</title>
+<text x="14" y="7">OLMo-2 7B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+10.9</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−9.1</text>
+<path d="M409.8 0H450.0 M409.8 -5v10 M450.0 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="433.9" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 275)"><title>Qwen2.5 14B: +19.7 [+15.1, +22.6]</title>
+<text x="14" y="7">Qwen2.5 14B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+10.1</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−9.7</text>
+<path d="M409.3 0H447.0 M409.3 -5v10 M447.0 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="432.6" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 311)"><title>Qwen2.5 32B: +16.0 [+11.3, +19.0]</title>
+<text x="14" y="7">Qwen2.5 32B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+7.4</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−8.6</text>
+<path d="M390.6 0H428.8 M390.6 -5v10 M428.8 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="413.8" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 347)"><title>Qwen2.5 7B: +14.2 [+10.1, +17.8]</title>
+<text x="14" y="7">Qwen2.5 7B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+7.2</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−7.0</text>
+<path d="M384.4 0H423.1 M384.4 -5v10 M423.1 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="405.1" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 383)"><title>Qwen2.5 1.5B: +9.1 [+5.4, +12.5]</title>
+<text x="14" y="7">Qwen2.5 1.5B</text>
+<text x="222" y="7" text-anchor="end" fill="#a53c16">+8.0</text>
+<text x="291" y="7" text-anchor="end" fill="#00655e">−1.0</text>
+<path d="M360.8 0H396.6 M360.8 -5v10 M396.6 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="379.3" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g transform="translate(0 419)"><title>Qwen2.5 0.5B: −2.9 [−5.8, +0.9]</title>
+<text x="14" y="7">Qwen2.5 0.5B</text>
+<text x="222" y="7" text-anchor="end" fill="#00655e">−2.8</text>
+<text x="291" y="7" text-anchor="end" fill="#a53c16">+0.1</text>
+<path d="M305.1 0H338.6 M305.1 -5v10 M338.6 -5v10" stroke="#125382" stroke-width="3"/>
+<circle cx="319.4" cy="0" r="6" fill="#125382" stroke="white" stroke-width="1.5"/></g>
+<g font-size="20" fill="#415466">
+<g text-anchor="middle">
+<text x="334" y="459">0</text>
+<text x="384" y="459">+10</text>
+<text x="434" y="459">+20</text>
+<text x="484" y="459">+30</text>
+</g>
+<text x="14" y="488">779 questions</text>
+<text x="526" y="488" text-anchor="end">Whiskers: paired 95% intervals</text>
+</g></g></svg>

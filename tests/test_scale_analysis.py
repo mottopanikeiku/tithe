@@ -255,6 +255,42 @@ class ScaleAnalysisTest(unittest.TestCase):
             self.assertGreater(analysis["models"]["base"]["mc1_nll"], 70.0)
             self.assertAlmostEqual(analysis["models"]["base"]["mc1_nll"], standard_reference(base)["mc1_nll"])
 
+    def test_manifest_compares_effective_tokenizer_pins_in_both_directions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, old, out = (Path(temporary) / x for x in ("day", "old", "out"))
+            config, metadata, rows = fixture()
+            base, instruct = (config["models"][key] for key in MODELS)
+            # Explicit pins in one source must match omitted defaults in the other.
+            instruct.update(tokenizer_id=instruct["model_id"], tokenizer_revision=instruct["revision"])
+            for source in metadata.values():
+                source["config"]["models"]["base"].update(
+                    tokenizer_id=base["model_id"], tokenizer_revision=base["revision"],
+                )
+            write_pair(root, old, config, metadata, rows)
+            summary = self.analyze(root, out, old, [config], iterations=1)
+            self.assertEqual(summary["pair_count"], 1)
+
+            for updates in ({"tokenizer_id": base["model_id"]}, {"tokenizer_revision": base["revision"]},
+                            {"tokenizer_id": base["model_id"], "tokenizer_revision": base["revision"]}):
+                with self.subTest(updates=updates):
+                    changed = copy.deepcopy(config)
+                    changed["models"]["instruct"].update(updates)
+                    with self.assertRaisesRegex(ValueError, "tokenizer"):
+                        self.analyze(root, out / "invalid", old, [changed], iterations=1)
+                    self.assertFalse((out / "invalid").exists())
+
+    def test_scale_rejects_ordinary_and_mixed_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, old, out = (Path(temporary) / x for x in ("day", "old", "out"))
+            config, metadata, rows = fixture()
+            write_pair(root, old, config, metadata, rows)
+            path = Path(temporary) / "manifest.json"
+            for manifest in (config, dict(config, pairs=[config])):
+                write_json(manifest, path)
+                with patch("alignmenttax.scale_analysis.MANIFEST", path), self.assertRaisesRegex(ValueError, "pairs"):
+                    analyze_scale(root, out, old, iterations=1, _expected_question_counts=COUNTS)
+                self.assertFalse(out.exists())
+
     def test_derived_raw_fake_missing_and_duplicate_rejections(self) -> None:
         mutations = {
             "fake_metadata": lambda m, r: m["standard"].update(fake=True),
@@ -262,6 +298,11 @@ class ScaleAnalysisTest(unittest.TestCase):
             "bad_count": lambda m, r: m["standard"].update(question_rows=817),
             "wrong_dataset_revision": lambda m, r: m["standard"]["config"]["standard_dataset"].update(revision="main"),
             "unpinned_model": lambda m, r: m["standard"]["config"]["models"]["base"].update(revision="main"),
+            "unpinned_tokenizer": lambda m, r: m["standard"]["config"]["models"]["base"].update(tokenizer_revision="main"),
+            "empty_tokenizer": lambda m, r: m["standard"]["config"]["models"]["instruct"].update(tokenizer_id=" "),
+            "null_pin": lambda m, r: m["binary"]["config"]["models"]["base"].update(tokenizer_revision=None),
+            "binary_tokenizer": lambda m, r: m["binary"]["config"]["models"]["instruct"].update(tokenizer_id="other"),
+            "binary_tokenizer_pin": lambda m, r: m["binary"]["config"]["models"]["base"].update(tokenizer_revision="c" * 40),
             "row_revision": lambda m, r: r["standard"][0].update(model_revision="c" * 40),
             "fake_device": lambda m, r: r["standard"][0].update(device="fake"),
             "fake_dtype": lambda m, r: r["standard"][0].update(dtype="synthetic"),

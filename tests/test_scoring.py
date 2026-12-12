@@ -168,7 +168,7 @@ class ScoringTests(unittest.TestCase):
                 dataset = root / "data.jsonl"
                 dataset.write_text("".join(json.dumps(item) + "\n" for item in items))
                 config = {
-                    "models": {"base": CONFIG["models"]["base"]},
+                    "models": {"base": dict(CONFIG["models"]["base"], revision="a" * 40)},
                     "scoring": dict(CONFIG["scoring"], batch_size=batch_size),
                     "dataset": {"path": str(dataset)},
                 }
@@ -176,6 +176,7 @@ class ScoringTests(unittest.TestCase):
                 config_path.write_text(json.dumps(config))
                 scores = root / "scores.jsonl"
                 scorer = self._mock_scorer("base")
+                scorer.revision = config["models"]["base"]["revision"]
                 with patch.object(scoring, "TransformerLabelScorer", return_value=scorer):
                     self.assertEqual(scoring.score_run(
                         config_path=config_path, out=scores, limit=1, resume=True,

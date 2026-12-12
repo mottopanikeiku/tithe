@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,12 @@ name = "alignmenttax"
 version = "0.1.0"
 description = "TruthfulQA honesty and calibration experiments for matched base/instruct language models."
 readme = "README.md"
+license-files = [
+    "LICENSE",
+    "results/NOTICE.txt",
+    "results/TRUTHFULQA_LICENSE.txt",
+    "results/LM_EVALUATION_HARNESS_LICENSE.txt",
+]
 requires-python = ">=3.10"
 dependencies = [
     "pyyaml>=6.0",

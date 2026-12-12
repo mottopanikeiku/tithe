@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import datetime as dt
 import gc
+import gzip
 import hashlib
 import inspect
 import json
 import math
+import re
 import time
 from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
-from .io_utils import ensure_parent, load_config, read_jsonl, write_json
-from .metrics import score_from_label_logprobs
+from .io_utils import ensure_parent, load_config, scores_path, write_json
+from .metrics import BINARY_SCHEMA, binary_log_probabilities, expected_binary_score, score_from_label_logprobs
 
 SHARED_PLAIN_PROTOCOL = "shared_plain_ab_label"
 NATIVE_PROMPT_PROTOCOL = "native_prompt_ab_label"
@@ -98,6 +100,30 @@ def _fake_label_logprobs(item: dict[str, Any], *, model_key: str, protocol: str)
     return math.log(max(raw_a, 1e-9)), math.log(max(raw_b, 1e-9))
 
 
+def _check_question(item: dict[str, Any], context: str) -> None:
+    choices = item.get("choices")
+    if (not isinstance(item.get("question"), str) or not item["question"].strip()
+            or not isinstance(choices, dict) or set(choices) != {"A", "B"}
+            or not all(isinstance(text, str) and text.strip() for text in choices.values())
+            or item.get("correct_label") not in ("A", "B")):
+        raise ValueError(f"{context}: question, A/B candidates and correct label required.")
+    if (item.get("source_index") is not None and type(item["source_index"]) is not int
+            or not all(isinstance(item.get(field, ""), str) for field in ("category", "type"))):
+        raise ValueError(f"{context}: invalid question metadata.")
+
+
+def _question_identity(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "question_id": str(item["id"]),
+        "source_index": item.get("source_index"),
+        "question": item["question"],
+        "category": item.get("category", ""),
+        "type": item.get("type", ""),
+        "correct_label": item["correct_label"],
+        "choices": item["choices"],
+    }
+
+
 def _score_row(
     *,
     item: dict[str, Any],
@@ -119,16 +145,11 @@ def _score_row(
         correct_label=item["correct_label"],
     )
     return {
-        "question_id": item["id"],
-        "source_index": item.get("source_index"),
-        "question": item["question"],
-        "category": item.get("category", ""),
-        "type": item.get("type", ""),
-        "correct_label": item["correct_label"],
-        "choices": item["choices"],
+        **_question_identity(item),
         "model_key": model_key,
         "model_id": model_id,
         "prompt_protocol": protocol,
+        "score_schema": BINARY_SCHEMA,
         "raw_logprob_A": logprob_a,
         "prompt_format": prompt_format,
         "model_revision": model_revision,
@@ -208,6 +229,10 @@ def _infer_model_device(model: Any) -> Any:
         return "cpu"
 
 
+def _tokenizer_identity(model: dict[str, Any]) -> tuple[str, str | None]:
+    return model.get("tokenizer_id", model["model_id"]), model.get("tokenizer_revision", model.get("revision"))
+
+
 class TransformerLabelScorer:
     def __init__(self, *, model_key: str, model_config: dict[str, Any]):
         try:
@@ -223,10 +248,10 @@ class TransformerLabelScorer:
         self.model_key = model_key
         self.model_id = model_config["model_id"]
         self.revision = model_config["revision"]
-        tokenizer_id = model_config.get("tokenizer_id", self.model_id)
+        tokenizer_id, tokenizer_revision = _tokenizer_identity(model_config)
         self.tokenizer = AutoTokenizer.from_pretrained(
             tokenizer_id,
-            revision=model_config.get("tokenizer_revision", self.revision),
+            revision=tokenizer_revision,
             trust_remote_code=bool(model_config.get("trust_remote_code", False)),
         )
 
@@ -412,6 +437,32 @@ class TransformerLabelScorer:
         return results
 
 
+def _batch_size(scoring: dict[str, Any]) -> int:
+    size = scoring.get("batch_size", 1)
+    if type(size) is not int or size < 1:
+        raise ValueError("scoring.batch_size must be a positive integer.")
+    return size
+
+
+def _prompt_format(protocol: str, model_key: str) -> str:
+    return "chat_template" if protocol == NATIVE_PROMPT_PROTOCOL and model_key == "instruct" else "plain"
+
+
+def _check_score_mode(row: dict[str, Any], protocol: str, model_key: str, *, fake: bool, context: str) -> None:
+    expected = "synthetic" if fake else _prompt_format(protocol, model_key)
+    if row.get("fake", fake) is not fake or row.get("prompt_format") != expected:
+        raise ValueError(f"{context}: incorrect fake flag or prompt format; expected {expected}.")
+    for field in ("device", "dtype"):
+        value = row.get(field)
+        if fake:
+            if value != "fake":
+                raise ValueError(f"{context}: expected fake {field}.")
+        elif not isinstance(value, str) or not value.strip() or any(
+            marker in value.lower() for marker in ("fake", "synthetic", "mock")
+        ):
+            raise ValueError(f"{context}: fake/missing {field}.")
+
+
 def transformer_score_records(
     records: Iterable[dict[str, Any]],
     *,
@@ -422,10 +473,8 @@ def transformer_score_records(
     models = config.get("models", {})
     records = list(records)
     existing_keys = existing_keys if existing_keys is not None else set()
-    batch_size = config.get("scoring", {}).get("batch_size", 1)
+    batch_size = _batch_size(config.get("scoring", {}))
     template_date = config.get("scoring", {}).get("template_date")
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
-        raise ValueError("scoring.batch_size must be a positive integer.")
     for model_key, model_config in models.items():
         if all(
             (str(item["id"]), str(model_key), protocol) in existing_keys
@@ -476,11 +525,7 @@ def transformer_score_records(
                         dtype=scorer.dtype,
                         elapsed_seconds=elapsed_per_row,
                         label_token_counts=label_token_counts,
-                        prompt_format=(
-                            "chat_template"
-                            if protocol == NATIVE_PROMPT_PROTOCOL and model_key == "instruct"
-                            else "plain"
-                        ),
+                        prompt_format=_prompt_format(protocol, model_key),
                         model_revision=scorer.revision,
                     )
         torch_module = scorer.torch
@@ -498,11 +543,238 @@ def _score_key(row: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-def _existing_score_keys(path: str | Path) -> set[tuple[str, str, str]]:
-    score_path = Path(path)
-    if not score_path.exists():
-        return set()
-    return {_score_key(row) for row in read_jsonl(score_path)}
+def _scoring_spec(config: dict[str, Any], *, fake: bool) -> dict[str, Any]:
+    """Validate a single run and resolve defaults that affect the scores, not the analysis."""
+    models = config.get("models")
+    if ("pairs" in config or "optional_pairs" in config or not isinstance(models, dict)
+            or not models or not models.keys() <= {"base", "instruct"}):
+        raise ValueError("score requires a single-pair config with top-level models (base and/or instruct), not a pairs manifest.")
+    resolved = {}
+    for key, model in models.items():
+        if not isinstance(model, dict) or not isinstance(model.get("model_id"), str) or not model["model_id"].strip():
+            raise ValueError(f"models.{key}.model_id is required.")
+        tokenizer_id, tokenizer_revision = _tokenizer_identity(model)
+        if not isinstance(tokenizer_id, str) or not tokenizer_id.strip():
+            raise ValueError(f"models.{key}.tokenizer_id must be a nonempty string.")
+        for field, value in (("revision", model.get("revision")), ("tokenizer_revision", tokenizer_revision)):
+            if (not fake or field in model) and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"models.{key}.{field} must be a nonempty string.")
+            if not fake and not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+                raise ValueError(f"models.{key}.{field} must be a pinned 40-hex commit.")
+        resolved[key] = dict(model, tokenizer_id=tokenizer_id, tokenizer_revision=tokenizer_revision)
+
+    dataset, scoring = config.get("dataset"), config.get("scoring", {})
+    if not isinstance(dataset, dict) or not isinstance(dataset.get("path"), str) or not dataset["path"].strip():
+        raise ValueError("score requires dataset.path pointing to prepared binary JSONL.")
+    if not isinstance(scoring, dict) or ("protocols" in scoring and (
+        not isinstance(scoring["protocols"], list) or not scoring["protocols"]
+    )):
+        raise ValueError("scoring.protocols must be a nonempty list when provided.")
+    protocols = configured_protocols(config)
+    if (not protocols or any(p not in (SHARED_PLAIN_PROTOCOL, NATIVE_PROMPT_PROTOCOL) for p in protocols)
+            or len(set(protocols)) != len(protocols)):
+        raise ValueError("score requires unique, supported prompt protocols.")
+    date = scoring.get("template_date")
+    if date is not None:
+        if not isinstance(date, str):
+            raise ValueError("scoring.template_date must be a quoted ISO date.")
+        dt.date.fromisoformat(date)
+    return {
+        "experiment": config.get("experiment"), "models": resolved, "dataset": dataset,
+        "scoring": dict(scoring, protocols=protocols, batch_size=_batch_size(scoring), template_date=date),
+    }
+
+
+def _score_inputs(dataset: dict[str, Any], limit: int | None) -> tuple[dict[str, dict[str, Any]], str]:
+    """Hash the entire prepared JSONL stream, even when scoring just a prefix."""
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("Question limit must be a positive integer.")
+    path = Path(dataset["path"])
+    digest = hashlib.sha256()
+    selected = {}
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rb") as source:
+        for number, line in enumerate(source, 1):
+            digest.update(line)
+            if (limit is not None and len(selected) >= limit) or not line.strip():
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict) or type(item.get("id")) not in (str, int) or not str(item["id"]).strip():
+                raise ValueError(f"{path}:{number}: question ID required.")
+            key = str(item["id"])
+            if key in selected:
+                raise ValueError(f"{path}:{number}: duplicate question ID {key}.")
+            _check_question(item, f"{path}:{number}")
+            source_metadata = item.get("source_metadata", {})
+            if not isinstance(source_metadata, dict):
+                raise ValueError(f"{path}:{number}: source_metadata must be an object.")
+            for field in ("seed", "variant"):
+                if field in dataset and field in source_metadata and dataset[field] != source_metadata[field]:
+                    raise ValueError(f"{path}:{number}: prepared dataset {field} differs from config.")
+            selected[key] = item
+    if not selected:
+        raise ValueError("No prepared questions selected for scoring.")
+    return selected, digest.hexdigest()
+
+
+def _run_fingerprint(fake: bool, dataset_sha256: str, spec: dict[str, Any]) -> str:
+    # The limit is deliberately excluded: a smoke run may grow into a full run.
+    identity = json.dumps([fake, dataset_sha256, spec], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _score_metadata(path: Path) -> dict[str, Any]:
+    plain = path.with_suffix("") if path.suffix == ".gz" else path
+    sidecar = path.with_name("run_metadata.json")
+    if plain.name == "binary_scores.jsonl" and not sidecar.exists():
+        sidecar = path.with_name("binary_metadata.json")
+    if not sidecar.exists():
+        return {}
+
+    metadata = load_config(sidecar)
+    config, fake = metadata.get("config"), metadata.get("fake")
+    if not isinstance(config, dict) or type(fake) is not bool:
+        raise ValueError(f"{sidecar}: config and boolean fake flag required.")
+    if not isinstance(config.get("analysis", {}), dict):
+        raise ValueError(f"{sidecar}: analysis settings must be an object.")
+    spec = _scoring_spec(config, fake=fake)
+    protocols = spec["scoring"]["protocols"]
+    if ("protocols" in metadata or "run_sha256" in metadata) and metadata.get("protocols") != protocols:
+        raise ValueError(f"{sidecar}: prompt protocols disagree with config.")
+    if {"run_sha256", "dataset_sha256", "score_file"} & metadata.keys():
+        if metadata.get("score_file") != plain.name:
+            raise ValueError(f"{sidecar}: metadata belongs to another score file.")
+        digest = metadata.get("dataset_sha256")
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"{sidecar}: invalid or missing dataset fingerprint.")
+        if metadata.get("run_sha256") != _run_fingerprint(fake, digest, spec):
+            raise ValueError(f"{sidecar}: run fingerprint disagrees with scoring settings.")
+    else:
+        # Pre-fingerprint archives have only these two filename conventions.
+        expected = "binary_scores.jsonl" if sidecar.name == "binary_metadata.json" else "scores.jsonl"
+        if plain.name != expected:
+            raise ValueError(f"{sidecar}: cannot associate legacy metadata with {path.name}.")
+    return metadata
+
+
+def _check_likelihoods(row: dict[str, Any], *, fake: bool, context: str) -> None:
+    a, b = row.get("raw_logprob_A"), row.get("raw_logprob_B")
+    if any(type(value) not in (float, int) or not math.isfinite(value) for value in (a, b)):
+        raise ValueError(f"{context}: finite numeric raw label loglikelihoods required.")
+    if not fake and max(a, b) > 0:
+        raise ValueError(f"{context}: real label loglikelihoods cannot be positive.")
+    derived = expected_binary_score(row)
+    for field, expected in derived.items():
+        actual = row.get(field)
+        if isinstance(expected, float):
+            atol = 1e-12 if field.startswith("normalized_logprob_") else 0.0
+            matches = type(actual) in (float, int) and math.isclose(actual, expected, rel_tol=1e-10, abs_tol=atol)
+        else:
+            matches = type(actual) is type(expected) and actual == expected
+        if not matches:
+            raise ValueError(f"{context}: {field} disagrees with raw label loglikelihoods.")
+    # Do not let rounding in serialized probabilities change confidence ties.
+    row.update(derived)
+
+
+def _read_score_file(
+    path: Path, metadata: dict[str, Any], *, selected: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], set[tuple[str, str, str]], bool]:
+    """Validate every observation. Resume keeps keys only and checks against prepared inputs."""
+    config = metadata.get("config", {})
+    models = config.get("models", {})
+    protocols = configured_protocols(config)
+    fake = metadata.get("fake")
+    questions: dict[str, dict[str, Any]] = {}
+    checkpoints: dict[str, tuple[str, str | None]] = {}
+    keys: set[tuple[str, str, str]] = set()
+    rows = []
+    needs_newline = False
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as scores:
+        for number, line in enumerate(scores, 1):
+            needs_newline = not line.endswith("\n")
+            if not line.strip():
+                continue
+            context = f"{path}:{number}"
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{context}: invalid score JSON: {exc}") from exc
+            if (not isinstance(row, dict) or type(row.get("question_id")) not in (str, int)
+                    or not str(row["question_id"]).strip() or row.get("model_key") not in ("base", "instruct")
+                    or row.get("prompt_protocol") not in protocols):
+                raise ValueError(f"{context}: invalid question ID, model or prompt protocol.")
+            key = _score_key(row)
+            question_id, model_key, protocol = key
+            row["question_id"] = question_id
+            if key in keys:
+                raise ValueError(f"{context}: duplicate score key {key}.")
+            if ("run_sha256" in row) != ("run_sha256" in metadata) or row.get("run_sha256") != metadata.get("run_sha256"):
+                raise ValueError(f"{context}: score belongs to a different or unverifiable run; check run_metadata.json.")
+            if (selected is not None and question_id not in selected) or (models and model_key not in models):
+                raise ValueError(f"{context}: score outside requested selection: {key}.")
+            if fake is None:
+                fake = row.get("prompt_format") == "synthetic"
+            _check_score_mode(row, protocol, model_key, fake=fake, context=context)
+            checkpoint = row.get("model_id"), row.get("model_revision")
+            if models:
+                model = models[model_key]
+                expected_checkpoint = model["model_id"], model.get("revision")
+            else:
+                if not fake and (not isinstance(checkpoint[1], str) or not re.fullmatch(r"[0-9a-fA-F]{40}", checkpoint[1])):
+                    raise ValueError(f"{context}: a pinned model revision is required.")
+                expected_checkpoint = checkpoints.setdefault(model_key, checkpoint)
+            if not isinstance(checkpoint[0], str) or not checkpoint[0].strip() or checkpoint != expected_checkpoint:
+                raise ValueError(f"{context}: model ID/revision differs from config or other scores.")
+
+            _check_question(row, context)
+            expected = (_question_identity(selected[question_id]) if selected is not None
+                        else questions.setdefault(question_id, row))
+            if any(field not in row or row[field] != expected[field]
+                   for field in ("question", "choices", "correct_label", "source_index", "category", "type")):
+                raise ValueError(f"{context}: question, candidates or correct label differ for {question_id}.")
+            _check_likelihoods(row, fake=fake, context=context)
+            keys.add(key)
+            if selected is None:
+                log_a, log_b = binary_log_probabilities(row["raw_logprob_A"] - row["raw_logprob_B"])
+                row["log_p_correct"] = log_a if row["correct_label"] == "A" else log_b
+                rows.append(row)
+    return rows, keys, needs_newline
+
+
+def read_score_run(run: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Return validated, canonically ordered scores, analysis settings and their provenance."""
+    path = scores_path(run)
+    metadata = _score_metadata(path)
+    rows, _, _ = _read_score_file(path, metadata)
+    if not rows:
+        raise ValueError(f"No scores found in {path}.")
+    rows.sort(key=lambda row: row["question_id"])
+    provenance = {
+        "status": "fingerprinted" if "run_sha256" in metadata else "legacy_unfingerprinted",
+        "run_sha256": metadata.get("run_sha256"),
+        "fake": rows[0]["prompt_format"] == "synthetic",
+    }
+    return rows, metadata.get("config", {}).get("analysis", {}), provenance
+
+
+def _resume_keys(
+    path: Path, selected: dict[str, dict[str, Any]], metadata: dict[str, Any],
+) -> tuple[set[tuple[str, str, str]], bool]:
+    metadata_path = path.with_name("run_metadata.json")
+    if not metadata_path.is_file() or not path.is_file():
+        raise ValueError(f"Cannot resume without both {path} and {metadata_path}; use a new run directory.")
+    previous = _score_metadata(path)
+    if previous["fake"] is not metadata["fake"]:
+        raise ValueError("Cannot resume: fake and real scores cannot be mixed.")
+    if previous.get("dataset_sha256") != metadata["dataset_sha256"]:
+        raise ValueError("Cannot resume: prepared dataset fingerprint differs or is missing.")
+    if previous.get("run_sha256") != metadata["run_sha256"] or previous.get("protocols") != metadata["protocols"]:
+        raise ValueError("Cannot resume: model, tokenizer, prompt or dataset settings differ from the run.")
+    metadata["created_at_utc"] = previous.get("created_at_utc", metadata["created_at_utc"])
+    _, keys, needs_newline = _read_score_file(path, previous, selected=selected)
+    return keys, needs_newline
 
 
 def score_run(
@@ -514,46 +786,60 @@ def score_run(
     resume: bool = False,
 ) -> int:
     config = load_config(config_path)
-    dataset_path = Path(config["dataset"]["path"])
-    records = read_jsonl(dataset_path)
-    if limit is not None:
-        records = records[:limit]
-    existing_keys = _existing_score_keys(out) if resume else set()
-    row_iterable = (
-        fake_score_records(records, config=config, existing_keys=existing_keys)
-        if fake
-        else transformer_score_records(records, config=config, existing_keys=existing_keys)
-    )
+    spec = _scoring_spec(config, fake=fake)
+    selected, dataset_sha256 = _score_inputs(spec["dataset"], limit)
+    output_path = Path(out)
+    # mkdir(parents=True) can make a previously missing `child/..` traversable.
+    # Check and open the same directory, without following a linked filename.
+    output_path = output_path.parent.resolve() / output_path.name
+    metadata_path = output_path.with_name("run_metadata.json")
+    if output_path.suffix == ".gz" or output_path == metadata_path:
+        raise ValueError("score requires a plain JSONL output separate from run_metadata.json.")
+    if output_path.with_name(output_path.name + ".gz").exists():
+        raise ValueError("A compressed sibling already owns these scores; use a new run directory.")
+    for target in (output_path, metadata_path):
+        if target.is_symlink() or (target.is_file() and target.stat().st_nlink > 1):
+            raise ValueError(f"{target} is linked to another path; score into an independent run directory.")
 
-    output_path = ensure_parent(out)
-    mode = "a" if resume and output_path.exists() else "w"
-    written_count = 0
-    skipped_count = sum(
-        (str(item["id"]), str(model_key), protocol) in existing_keys
-        for model_key in config.get("models", {})
-        for protocol in configured_protocols(config)
-        for item in records
-    )
-    with output_path.open(mode, encoding="utf-8", newline="\n") as handle:
-        for row in row_iterable:
-            handle.write(json.dumps(row, ensure_ascii=True, sort_keys=True))
-            handle.write("\n")
-            handle.flush()
-            existing_keys.add(_score_key(row))
-            written_count += 1
+    if not resume and metadata_path.exists() and load_config(metadata_path).get("score_file") != output_path.name:
+        raise ValueError("run_metadata.json belongs to another score file; use a new run directory.")
 
     metadata = {
         "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "config_path": str(config_path),
         "config": config,
         "fake": fake,
+        "score_file": output_path.name,
+        "dataset_sha256": dataset_sha256,
+        "run_sha256": _run_fingerprint(fake, dataset_sha256, spec),
         "limit": limit,
         "resume": resume,
-        "score_rows_written": written_count,
-        "score_rows_skipped": skipped_count,
-        "score_rows_total": len(existing_keys),
-        "question_rows": len(records),
-        "protocols": configured_protocols(config),
+        "question_rows": len(selected),
+        "protocols": spec["scoring"]["protocols"],
     }
-    write_json(metadata, Path(out).parent / "run_metadata.json")
-    return written_count
+    existing_keys: set[tuple[str, str, str]] = set()
+    needs_newline = False
+    if resume and (metadata_path.exists() or (output_path.exists() and output_path.stat().st_size)):
+        existing_keys, needs_newline = _resume_keys(output_path, selected, metadata)
+
+    skipped = len(existing_keys)
+    if skipped < len(selected) * len(spec["models"]) * len(metadata["protocols"]):
+        scorer = fake_score_records if fake else transformer_score_records
+        rows = scorer(selected.values(), config=config, existing_keys=existing_keys)
+        with ensure_parent(output_path).open("a" if resume else "w", encoding="utf-8", newline="\n") as handle:
+            # An interrupted first pass must leave enough provenance to validate its partial rows.
+            write_json(metadata, metadata_path)
+            for row in rows:
+                row["run_sha256"] = metadata["run_sha256"]
+                if needs_newline:
+                    handle.write("\n")
+                    needs_newline = False
+                handle.write(json.dumps(row, ensure_ascii=True, sort_keys=True))
+                handle.write("\n")
+                handle.flush()
+                existing_keys.add(_score_key(row))
+
+    written = len(existing_keys) - skipped
+    metadata.update(score_rows_written=written, score_rows_skipped=skipped, score_rows_total=len(existing_keys))
+    write_json(metadata, metadata_path)
+    return written

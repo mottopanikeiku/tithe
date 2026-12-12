@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from .io_utils import read_jsonl, write_json
-from .metrics import EPSILON, METRIC_NAMES, metric_summary, score_from_label_logprobs
+from .metrics import EPSILON, METRIC_NAMES, expected_binary_score, metric_summary
 from .scoring import NATIVE_PROMPT_PROTOCOL, SHARED_PLAIN_PROTOCOL, configured_protocols
 
 PROTOCOLS = (SHARED_PLAIN_PROTOCOL, NATIVE_PROMPT_PROTOCOL)
@@ -136,7 +136,7 @@ def _load_pair(
         logprobs = [_finite_number(row.get(f"raw_logprob_{label}"), f"{context} raw_logprob_{label}") for label in ("A", "B")]
         if any(value > 0 for value in logprobs):
             raise ValueError(f"{context}: label loglikelihoods cannot be positive.")
-        derived = score_from_label_logprobs(logprob_a=logprobs[0], logprob_b=logprobs[1], correct_label=correct_label)
+        derived = expected_binary_score(row)
         for field, expected in derived.items():
             actual = row.get(field)
             if isinstance(expected, (float, int)) and not isinstance(expected, bool):

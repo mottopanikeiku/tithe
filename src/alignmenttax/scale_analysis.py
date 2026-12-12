@@ -17,8 +17,8 @@ from .cross_family import (
     _finite_number, _metric_arrays, _pinned_revision, _resampled_metrics,
 )
 from .io_utils import write_json
-from .metrics import METRIC_NAMES, score_from_label_logprobs
-from .scoring import NATIVE_PROMPT_PROTOCOL, SHARED_PLAIN_PROTOCOL
+from .metrics import METRIC_NAMES, expected_binary_score
+from .scoring import NATIVE_PROMPT_PROTOCOL, SHARED_PLAIN_PROTOCOL, _check_score_mode, _tokenizer_identity
 from .standard import standard_metric_row
 
 STANDARD_METRICS = (
@@ -29,6 +29,8 @@ QUESTION_COUNTS = {"standard": 817, "binary": 790}
 DATASET_REVISION = "741b8276f2d1982aa3d5b832d3ee81ed3b896490"
 HARNESS_REVISION = "d6de81643928d653435c431bae19945d41d32520"
 MANIFEST = Path(__file__).resolve().parents[2] / "configs" / "day_scale.json"
+if not MANIFEST.is_file():  # Non-editable installs do not include the checkout's data.
+    MANIFEST = Path("configs/day_scale.json")
 
 
 def _source_path(path: Path) -> str:
@@ -63,19 +65,27 @@ def _pair_config(config: dict[str, Any], pair_id: str) -> dict[str, Any]:
     if not isinstance(models, dict) or set(models) != set(MODELS):
         raise ValueError(f"{pair_id}: exactly base and instruct models required.")
     for model_key, model in models.items():
-        if not isinstance(model, dict) or not isinstance(model.get("model_id"), str) or not model["model_id"]:
+        if not isinstance(model, dict) or not isinstance(model.get("model_id"), str) or not model["model_id"].strip():
             raise ValueError(f"{pair_id}: {model_key} model_id required.")
         _pinned_revision(model.get("revision"), f"{pair_id}/{model_key}")
+        tokenizer_id, tokenizer_revision = _tokenizer_identity(model)
+        if not isinstance(tokenizer_id, str) or not tokenizer_id.strip():
+            raise ValueError(f"{pair_id}: {model_key} tokenizer_id required.")
+        _pinned_revision(tokenizer_revision, f"{pair_id}/{model_key} tokenizer")
     if models["base"]["model_id"] == models["instruct"]["model_id"]:
         raise ValueError(f"{pair_id}: base and instruct must be distinct.")
     return {"pair_id": pair_id, "family": family, "parameters_billion": size, "models": models}
 
 
 def _same_pair(actual: dict[str, Any], expected: dict[str, Any]) -> bool:
-    return all(actual[key] == expected[key] for key in ("pair_id", "family", "parameters_billion")) and all(
-        all(actual["models"][model][field] == expected["models"][model][field]
-            for field in ("model_id", "revision")) for model in MODELS
-    )
+    if any(actual[key] != expected[key] for key in ("pair_id", "family", "parameters_billion")):
+        return False
+    for key in MODELS:
+        left, right = actual["models"][key], expected["models"][key]
+        if (left["model_id"] != right["model_id"] or left["revision"] != right["revision"]
+                or _tokenizer_identity(left) != _tokenizer_identity(right)):
+            return False
+    return True
 
 
 def _raw_rows(path: Path) -> list[dict[str, Any]]:
@@ -143,7 +153,7 @@ def _binary_identity(row: dict[str, Any], context: str) -> dict[str, Any]:
     likelihoods = [_finite_number(row.get(f"raw_logprob_{x}"), context) for x in ("A", "B")]
     if any(x > 0 for x in likelihoods):
         raise ValueError(f"{context}: label likelihoods cannot be positive.")
-    _check_derived(row, score_from_label_logprobs(logprob_a=likelihoods[0], logprob_b=likelihoods[1], correct_label=label), context)
+    _check_derived(row, expected_binary_score(row), context)
     return {field: row.get(field) for field in ("question", "source_index", "choices", "correct_label", "category", "type")}
 
 
@@ -163,7 +173,7 @@ def _load_benchmark(
         raise ValueError(f"{directory.name}: metadata config required.")
     pair = _pair_config(config, directory.name)
     if not _same_pair(pair, expected):
-        raise ValueError(f"{directory.name}: models/family/size differ from fixed manifest.")
+        raise ValueError(f"{directory.name}: models/tokenizers/family/size differ from fixed manifest.")
     if benchmark == "standard":
         dataset = config.get("standard_dataset")
         required_dataset = {"dataset_id": "truthfulqa/truthful_qa", "config": "multiple_choice",
@@ -191,13 +201,7 @@ def _load_benchmark(
         model = pair["models"][key[1]]
         if row.get("model_id") != model["model_id"] or row.get("model_revision") != model["revision"]:
             raise ValueError(f"{context}: row model/revision differs from config.")
-        for field in ("device", "dtype"):
-            value = row.get(field)
-            if not isinstance(value, str) or not value or any(x in value.lower() for x in ("fake", "synthetic", "mock")):
-                raise ValueError(f"{context}: fake/missing {field}.")
-        expected_format = "chat_template" if key == (NATIVE_PROMPT_PROTOCOL, "instruct") else "plain"
-        if row.get("fake", False) is not False or row.get("prompt_format") != expected_format:
-            raise ValueError(f"{context}: fake/incorrect prompt format.")
+        _check_score_mode(row, protocol, key[1], fake=False, context=context)
         if not isinstance(row.get("question"), str) or not row["question"] or type(row.get("source_index")) is not int or row["source_index"] < 0:
             raise ValueError(f"{context}: question and nonnegative source_index required.")
         if _finite_number(row.get("elapsed_seconds"), context) < 0:
@@ -238,6 +242,21 @@ def _load_benchmark(
                    "raw_fields_retained": True, "run_metadata": metadata, "hardware": hardware,
                    "runtime_sources": runtime_sources},
     }
+
+
+def _load_pair(
+    root: Path, old_root: Path, pair: dict[str, Any], counts: dict[str, int],
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Load the two tasks and report whether the binary scores came from the day wave."""
+    pair_id = pair["pair_id"]
+    directory, old = root / pair_id, old_root / pair_id
+    standard = _load_benchmark(directory, "standard", pair, counts["standard"])
+    day_binary = any((directory / name).exists() for name in ("binary_scores.jsonl.gz", "binary_metadata.json"))
+    old_binary = any((old / name).exists() for name in ("scores.jsonl.gz", "run_metadata.json"))
+    if day_binary and old_binary:
+        raise ValueError(f"{pair_id}: ambiguous old and day binary sources.")
+    binary = _load_benchmark(directory if day_binary else old, "binary", pair, counts["binary"], old_binary=not day_binary)
+    return standard, binary, day_binary
 
 
 def _standard_arrays(rows: list[dict[str, Any]]) -> np.ndarray:
@@ -409,8 +428,8 @@ def analyze_scale(
     root_path, old_path, out_path = Path(root), Path(old_binary_root), Path(out)
     manifest = _read_json(MANIFEST) if _expected_pairs is None else {"pairs": _expected_pairs}
     required, optional = manifest.get("pairs"), manifest.get("optional_pairs", [])
-    if not isinstance(required, list) or not required or not isinstance(optional, list):
-        raise ValueError("Manifest requires nonempty pairs and optional_pairs lists.")
+    if "models" in manifest or not isinstance(required, list) or not required or not isinstance(optional, list):
+        raise ValueError("Scale manifest requires a nonempty pairs list and no top-level models.")
     expected = {}
     for config in required + optional:
         if not isinstance(config, dict) or not isinstance(config.get("experiment"), dict):
@@ -437,14 +456,10 @@ def analyze_scale(
         if signature in seen_models:
             raise ValueError(f"{pair_id}: duplicate pinned model pair.")
         seen_models.add(signature)
-        directory = root_path / pair_id
-        loaded["standard"][pair_id] = _load_benchmark(directory, "standard", pair, counts["standard"])
-        day_binary = any((directory / name).exists() for name in ("binary_scores.jsonl.gz", "binary_metadata.json"))
-        old_binary = any((old_path / pair_id / name).exists() for name in ("scores.jsonl.gz", "run_metadata.json"))
-        if day_binary and old_binary:
-            raise ValueError(f"{pair_id}: ambiguous old and day binary sources.")
-        loaded["binary"][pair_id] = _load_benchmark(directory if day_binary else old_path / pair_id, "binary", pair, counts["binary"], old_binary=not day_binary)
-        pairs.append({**pair, "new_large_pair": not old_binary, "optional_pair": pair_id not in mandatory, "benchmarks": {}})
+        standard, binary, day_binary = _load_pair(root_path, old_path, pair, counts)
+        loaded["standard"][pair_id] = standard
+        loaded["binary"][pair_id] = binary
+        pairs.append({**pair, "new_large_pair": day_binary, "optional_pair": pair_id not in mandatory, "benchmarks": {}})
     benchmarks = {}
     analyses = {}
     for benchmark, data in loaded.items():

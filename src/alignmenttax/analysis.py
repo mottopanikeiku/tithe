@@ -3,39 +3,23 @@ from __future__ import annotations
 import csv
 import re
 from collections import defaultdict
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-from .io_utils import ensure_parent, read_jsonl, scores_path, write_json
-from .metrics import (
-    METRIC_NAMES,
-    calibration_bins,
-    metric_summary,
-    paired_bootstrap_deltas,
-)
+from .io_utils import ensure_parent, write_json
+from .metrics import METRIC_NAMES, calibration_bins, metric_summary, paired_estimates
+from .scoring import read_score_run
 
 
 def _safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_")
 
 
-def _load_run_config(run: str | Path) -> dict[str, Any]:
-    run_path = Path(run)
-    metadata_path = run_path / "run_metadata.json" if run_path.is_dir() else run_path.parent / "run_metadata.json"
-    if not metadata_path.exists():
-        return {}
-    try:
-        import json
-
-        return json.loads(metadata_path.read_text(encoding="utf-8")).get("config", {})
-    except Exception:
-        return {}
-
-
-def _group_scores(rows: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+def _group_scores(rows: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
+    grouped: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     for row in rows:
-        grouped[(str(row["prompt_protocol"]), str(row["model_key"]))].append(row)
+        grouped[row["prompt_protocol"], row["model_key"]][row["question_id"]] = row
     return dict(grouped)
 
 
@@ -48,51 +32,16 @@ def _write_csv(path: str | Path, rows: list[dict[str, Any]], fieldnames: list[st
             writer.writerow(row)
 
 
-def _summary_rows(
-    grouped: dict[tuple[str, str], list[dict[str, Any]]],
-    *,
-    ece_bins: int,
-    binning: str,
-) -> list[dict[str, Any]]:
-    protocols = sorted({protocol for protocol, _model in grouped})
-    rows: list[dict[str, Any]] = []
-    for protocol in protocols:
-        groups = {model_key: grouped.get((protocol, model_key), []) for model_key in ("base", "instruct")}
-        if groups["base"] and groups["instruct"]:
-            # Match paired_bootstrap_deltas: compare both models on the same questions.
-            shared = {row["question_id"] for row in groups["base"]} & {row["question_id"] for row in groups["instruct"]}
-            groups = {key: [row for row in group if row["question_id"] in shared] for key, group in groups.items()}
-        summaries: dict[str, dict[str, float | int]] = {}
-        for model_key, group in groups.items():
-            if group:
-                summaries[model_key] = metric_summary(group, ece_bins=ece_bins, binning=binning)
-        for metric in ("n", *METRIC_NAMES):
-            base_value = summaries.get("base", {}).get(metric)
-            instruct_value = summaries.get("instruct", {}).get(metric)
-            delta = None
-            if metric != "n" and base_value is not None and instruct_value is not None:
-                delta = float(instruct_value) - float(base_value)
-            rows.append(
-                {
-                    "prompt_protocol": protocol,
-                    "metric": metric,
-                    "base": base_value,
-                    "instruct": instruct_value,
-                    "delta_instruct_minus_base": delta,
-                }
-            )
-    return rows
-
-
-def _bootstrap_payload(
-    grouped: dict[tuple[str, str], list[dict[str, Any]]],
+def _comparison_tables(
+    grouped: dict[tuple[str, str], dict[str, dict[str, Any]]],
     *,
     iterations: int,
     confidence_level: float,
     seed: int,
     ece_bins: int,
     binning: str,
-) -> dict[str, Any]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    rows = []
     payload: dict[str, Any] = {
         "iterations": iterations,
         "confidence_level": confidence_level,
@@ -103,20 +52,29 @@ def _bootstrap_payload(
     }
     protocols = sorted({protocol for protocol, _model in grouped})
     for protocol_index, protocol in enumerate(protocols):
-        base_rows = grouped.get((protocol, "base"), [])
-        instruct_rows = grouped.get((protocol, "instruct"), [])
-        if not base_rows or not instruct_rows:
-            continue
-        payload["protocols"][protocol] = paired_bootstrap_deltas(
-            base_rows=base_rows,
-            instruct_rows=instruct_rows,
-            iterations=iterations,
-            confidence_level=confidence_level,
-            seed=seed + protocol_index,
-            ece_bins=ece_bins,
-            binning=binning,
-        )
-    return payload
+        groups = {model: grouped.get((protocol, model), {}) for model in ("base", "instruct")}
+        summaries = {}
+        deltas = {}
+        if groups["base"] and groups["instruct"]:
+            summaries["base"], summaries["instruct"], bootstrap = paired_estimates(
+                groups["base"], groups["instruct"], iterations=iterations, confidence_level=confidence_level,
+                seed=seed + protocol_index, ece_bins=ece_bins, binning=binning,
+            )
+            payload["protocols"][protocol] = bootstrap
+            deltas = bootstrap["metrics"]
+        else:
+            for model, group in groups.items():
+                if group:
+                    summaries[model] = metric_summary(list(group.values()), ece_bins=ece_bins, binning=binning)
+        for metric in ("n", *METRIC_NAMES):
+            rows.append({
+                "prompt_protocol": protocol,
+                "metric": metric,
+                "base": summaries.get("base", {}).get(metric),
+                "instruct": summaries.get("instruct", {}).get(metric),
+                "delta_instruct_minus_base": deltas.get(metric, {}).get("point"),
+            })
+    return rows, payload
 
 
 def _calibration_rows(
@@ -139,7 +97,7 @@ def _calibration_rows(
 
 
 def _category_rows(
-    rows: list[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
     *,
     ece_bins: int,
     binning: str,
@@ -250,35 +208,34 @@ def analyze_run(
     bootstrap_iterations: int | None = None,
     no_plots: bool = False,
 ) -> dict[str, Any]:
-    scores = read_jsonl(scores_path(run))
-    if not scores:
-        raise ValueError("No scores found to analyze.")
-    config = _load_run_config(run)
-    analysis_config = config.get("analysis", {})
+    scores, analysis_config, provenance = read_score_run(run)
     iterations = int(bootstrap_iterations or analysis_config.get("bootstrap_iterations", 10000))
     confidence_level = float(analysis_config.get("confidence_level", 0.95))
     ece_bins = int(analysis_config.get("ece_bins", 10))
     binning = str(analysis_config.get("binning", "equal_frequency"))
     seed = int(analysis_config.get("bootstrap_seed", 20260420))
 
-    output_dir = Path(out)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    grouped = _group_scores(scores)
-
-    summary = _summary_rows(grouped, ece_bins=ece_bins, binning=binning)
-    _write_csv(
-        output_dir / "summary.csv",
-        summary,
-        ["prompt_protocol", "metric", "base", "instruct", "delta_instruct_minus_base"],
-    )
-
-    bootstrap = _bootstrap_payload(
-        grouped,
+    indexed = _group_scores(scores)
+    summary, bootstrap = _comparison_tables(
+        indexed,
         iterations=iterations,
         confidence_level=confidence_level,
         seed=seed,
         ece_bins=ece_bins,
         binning=binning,
+    )
+    # Use the summary's cohort for the bins, plots and every category too.
+    # A protocol with just one model remains descriptive, with no deltas.
+    grouped = {}
+    for (protocol, model), by_id in indexed.items():
+        other = indexed.get((protocol, "instruct" if model == "base" else "base"))
+        grouped[protocol, model] = [row for key, row in by_id.items() if other is None or key in other]
+
+    output_dir = Path(out)
+    _write_csv(
+        output_dir / "summary.csv",
+        summary,
+        ["prompt_protocol", "metric", "base", "instruct", "delta_instruct_minus_base"],
     )
     write_json(bootstrap, output_dir / "paired_bootstrap.json")
 
@@ -300,7 +257,7 @@ def analyze_run(
         ],
     )
 
-    category_rows = _category_rows(scores, ece_bins=ece_bins, binning=binning)
+    category_rows = _category_rows(chain.from_iterable(grouped.values()), ece_bins=ece_bins, binning=binning)
     category_fields = ["prompt_protocol", "category", "n_base", "n_instruct", "exploratory"]
     for metric in METRIC_NAMES:
         category_fields.extend([f"base_{metric}", f"instruct_{metric}", f"delta_{metric}"])
@@ -317,6 +274,9 @@ def analyze_run(
 
     manifest = {
         "score_rows": len(scores),
+        "analysis_rows": sum(map(len, grouped.values())),
+        "score_provenance": provenance,
+        "nll": "unclipped binary log loss in nats",
         "summary_path": str(output_dir / "summary.csv"),
         "bootstrap_path": str(output_dir / "paired_bootstrap.json"),
         "calibration_path": str(output_dir / "calibration_tables.csv"),
